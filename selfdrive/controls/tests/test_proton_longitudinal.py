@@ -153,8 +153,10 @@ def test_proton_one_bar_settles_after_lead_slows():
   assert np.min(output[:, 1]) > 4.0
   assert np.min(output[:, 3]) > -3.0, "moderate lead slowdown caused excessive braking"
   assert np.max(np.abs(np.diff(output[:, 4]))) < 0.3, "ordinary braking command jumped abruptly"
+  # The stale brake integral used to leave 1.5 m of extra room 15-25 s after the
+  # slowdown, shrinking for another 20 s. It is now back on target by then.
   excess_gaps = [np.mean(output[start:start + 1000, 1]) - plant.target_gap(15.0) for start in (4000, 5000, 6000)]
-  assert excess_gaps[0] > excess_gaps[1] > excess_gaps[2], "excess gap is not converging after the slowdown"
+  assert np.max(np.abs(excess_gaps)) < 0.5, "gap has not returned to target 15 s after the slowdown"
   assert abs(np.mean(tail[:, 1]) - plant.target_gap(15.0)) < 1.5
   assert np.ptp(tail[:, 1]) < 1.0
   assert np.max(np.abs(tail[:, 2] - 15.0)) < 0.15
@@ -178,7 +180,9 @@ def test_proton_one_bar_recovers_promptly_after_speed_dip(speed, actuator_delay)
   assert np.min(slowdown[:, 3]) > (-1.1 - 1.0 / 18.0 if speed >= 20.0 else -1.3)
   if speed >= 20.0:
     transition = output[(output[:, 0] >= 20.0) & (output[:, 0] < 40.0)]
-    assert np.max(np.abs(np.diff(transition[:, 3]) / DT_CTRL)) < 1.45
+    # Whole-step CAN commands move this peak by about 0.1 m/s^3 depending on
+    # where a two-step jump lands: 1.38-1.48 across the two actuator delays.
+    assert np.max(np.abs(np.diff(transition[:, 3]) / DT_CTRL)) < 1.5
   assert np.min(recovery[:, 2]) > speed - 2.65, "kept braking below the lead's new speed"
   steady_targets = np.array([plant.target_gap(v) for v in recovery[:, 2]])
   assert np.max(recovery[:, 1] - steady_targets) < 3.5, "left too much extra room after the lead recovered"
@@ -300,6 +304,64 @@ def test_proton_one_bar_feedforward_bound_preserves_braking_authority(planned_ac
     assert command == pytest.approx(-3.5), "full planned braking was weakened"
   else:
     assert command < planned_accel, "speed-error feedback was incorrectly capped with feedforward"
+
+
+def constant_accel_plan(accel, personality=log.LongitudinalPersonality.aggressive):
+  plan = log.LongitudinalPlan.new_message()
+  plan.personality = personality
+  plan.accels = [accel] * CONTROL_N
+  plan.speeds = (25.0 + accel * np.array(ModelConstants.T_IDXS[:CONTROL_N])).tolist()
+  return plan
+
+
+def run_longcontrol_with_brake_integral(model, plan, experimental_mode=False):
+  controller = LongControl(CarInterface.get_non_essential_params(model))
+  state = car.CarState.new_message()
+  state.vEgo = 25.0
+  controller.pid.i = -0.3
+  integrals = []
+  for _ in range(100):
+    controller.update(True, state, plan, (-3.5, 3.0), 0.0, experimental_mode=experimental_mode)
+    integrals.append(controller.pid.i)
+  return integrals
+
+
+def test_proton_one_bar_fades_a_stale_brake_integral_once_the_plan_accelerates():
+  # While braking, the car answers 0.4-0.5 s late, so the speed PID builds a
+  # braking integral. After the lead levels off that integral held the car
+  # back for seconds while the plan already asked to accelerate.
+  integrals = run_longcontrol_with_brake_integral(CAR.S70, constant_accel_plan(0.5))
+  assert all(later >= earlier for earlier, later in zip(integrals, integrals[1:], strict=False))
+  assert -0.1 < integrals[-1] <= -0.06, "one second of planned acceleration should leave only the small kept part"
+
+
+@pytest.mark.parametrize("planned_accel", [-1.0, 0.0, 0.1])
+def test_proton_one_bar_keeps_the_brake_integral_unless_the_plan_clearly_accelerates(planned_accel):
+  integrals = run_longcontrol_with_brake_integral(CAR.S70, constant_accel_plan(planned_accel))
+  assert integrals[-1] == pytest.approx(-0.3), "braking authority must not fade while the plan still brakes or holds"
+
+
+@pytest.mark.parametrize(("model", "personality", "experimental_mode"), [
+  (CAR.S70, log.LongitudinalPersonality.standard, False),
+  (CAR.S70, log.LongitudinalPersonality.relaxed, False),
+  (CAR.S70, log.LongitudinalPersonality.aggressive, True),
+  (CAR.X50, log.LongitudinalPersonality.aggressive, False),
+])
+def test_proton_brake_integral_fade_is_one_bar_acc_only(model, personality, experimental_mode):
+  integrals = run_longcontrol_with_brake_integral(model, constant_accel_plan(0.5, personality), experimental_mode)
+  assert integrals[-1] == pytest.approx(-0.3)
+
+
+@pytest.mark.parametrize("actuator_delay", [0.4, 0.5])
+def test_proton_one_bar_does_not_hang_back_after_a_firm_slowdown(actuator_delay):
+  def lead_speed(t):
+    return float(np.interp(t, [0.0, 20.0, 25.0, 60.0], [25.0, 25.0, 15.0, 15.0]))
+
+  plant, output = run_proton_following(25.0, lead_speed, actuator_delay=actuator_delay)
+  after = output[output[:, 0] >= 25.0]
+  steady_targets = np.array([plant.target_gap(v) for v in after[:, 2]])
+  assert np.max(after[:, 1] - steady_targets) < 2.2, "dropped too far back after the lead finished slowing"
+  assert np.min(output[:, 1]) > 4.0
 
 
 @pytest.mark.parametrize("actuator_delay", [0.4, 0.5])
@@ -441,6 +503,18 @@ def test_one_bar_motion_mode_matches_the_encoded_command(command):
   expected_mode = 4 if values["CMD"] < 0.0 else 6 if values["CMD"] > 0.0 else 1
   assert values["MOTION_CONTROL"] == expected_mode
   assert [values[signal] for signal in command_signals] == original_amounts
+
+
+@pytest.mark.parametrize(("command", "encoded", "mode"), [(-0.6, 0.0, 1), (-0.9, 0.0, 1), (-1.1, -1.0, 4)])
+def test_one_bar_enters_brake_mode_only_for_a_full_step_request(command, encoded, mode):
+  plant = ProtonFollowingPlant(25.0)
+  plant.cs.out.vEgo = 25.0
+  plant.cc.actuators.accel = command / 18.0
+  _, can_sends = plant.controller.update(plant.cc, plant.cs, 0)
+  plant.parser.update_strings([can_list_to_can_capnp(can_sends)])
+  values = plant.parser.vl["ACC_CMD"]
+  assert values["CMD"] == encoded
+  assert values["MOTION_CONTROL"] == mode
 
 
 def test_one_bar_keeps_fractional_throttle_ramp_state_before_can_rounding():

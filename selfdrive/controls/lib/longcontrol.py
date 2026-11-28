@@ -8,6 +8,15 @@ from openpilot.selfdrive.modeld.constants import ModelConstants
 
 LongCtrlState = car.CarControl.Actuators.LongControlState
 
+# X50 FL one-bar: the car answers braking 0.4-0.5 s late, so speed error builds
+# during a slowdown and the PID stores a braking integral. That integral is
+# needed while braking. Once the plan asks to accelerate again it only holds the
+# car back, which showed as dropping back and a slow catch-up. Fade the part
+# beyond a small kept amount while the plan clearly accelerates.
+BRAKE_INTEGRAL_FADE_MIN_ACCEL = 0.15
+BRAKE_INTEGRAL_FADE_KEEP = 0.06
+BRAKE_INTEGRAL_FADE_TAU = 0.5
+
 
 def long_control_state_trans(CP, active, long_control_state, v_ego, v_target,
                              v_target_1sec, brake_pressed, cruise_standstill):
@@ -69,6 +78,8 @@ class LongControl:
 
   def update(self, active, CS, long_plan, accel_limits, t_since_plan, experimental_mode=False):
     """Update longitudinal control. This updates the state machine and runs a PID loop"""
+    one_bar_acc = self.proton_x50_fl and not experimental_mode and long_plan.personality == log.LongitudinalPersonality.aggressive
+
     # Interp control trajectory
     speeds = long_plan.speeds
     if len(speeds) == CONTROL_N:
@@ -84,7 +95,7 @@ class LongControl:
       v_target = min(v_target_lower, v_target_upper)
       a_target = min(a_target_lower, a_target_upper)
 
-      if self.proton_x50_fl and not experimental_mode and long_plan.personality == log.LongitudinalPersonality.aggressive:
+      if one_bar_acc:
         # The delay projection assumes constant jerk. When braking rises then
         # levels off, it can invent stronger braking than any point in the plan.
         # Keep feedforward within the planned range; PID feedback and the stock
@@ -129,6 +140,10 @@ class LongControl:
       prevent_overshoot = not self.CP.stoppingControl and CS.vEgo < 1.5 and v_target_1sec < 0.7 and v_target_1sec < self.v_pid
       deadzone = interp(CS.vEgo, self.CP.longitudinalTuning.deadzoneBP, self.CP.longitudinalTuning.deadzoneV)
       freeze_integrator = prevent_overshoot
+
+      if one_bar_acc and a_target > BRAKE_INTEGRAL_FADE_MIN_ACCEL and self.pid.i < -BRAKE_INTEGRAL_FADE_KEEP:
+        stale = self.pid.i + BRAKE_INTEGRAL_FADE_KEEP
+        self.pid.i -= stale * DT_CTRL / (BRAKE_INTEGRAL_FADE_TAU + DT_CTRL)
 
       error = self.v_pid - CS.vEgo
       error_deadzone = apply_deadzone(error, deadzone)

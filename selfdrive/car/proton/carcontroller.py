@@ -15,6 +15,14 @@ SNG_DEFAULT_RESUME_DELAY_S = 3.1
 SNG_CLOSE_FOLLOW_RESUME_DELAY_S = 0.5
 SNG_TWO_BAR_RESUME_DELAY_S = 1.5
 
+# One-bar brake hysteresis, in CAN steps (1/18 m/s^2 each). Commands are sent
+# as whole steps and any negative step selects brake mode. Plain rounding turned
+# half a step of request into a full brake step, which overshot and released,
+# so brake mode chattered while following. Start at a full step and hold down
+# to half a step, where rounding already sends zero.
+BRAKE_ENGAGE_CMD = -1.0
+BRAKE_RELEASE_CMD = -0.5
+
 
 @dataclass(frozen=True)
 class LongBlendParams:
@@ -159,6 +167,11 @@ class CarController(CarControllerBase):
       # to the one-bar feedback loop.
       rate_down = params.stock_brake_rate if stock_scaled < params.stock_brake_threshold else 0.5
       accel_cmd = min(accel_raw, max(accel_cmd, min(previous_accel, 0.0) - rate_down))
+
+    if accel_cmd < 0.0 and stock_scaled >= params.stock_brake_threshold:
+      brake_wanted = accel_cmd < BRAKE_RELEASE_CMD if previous_accel < 0.0 else accel_cmd <= BRAKE_ENGAGE_CMD
+      if not brake_wanted:
+        accel_cmd = 0.0
 
     return accel_cmd, urgent_stock_brake, params
 

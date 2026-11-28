@@ -178,7 +178,7 @@ def test_one_bar_does_not_delay_planned_braking():
   # brake. Its request must not wait for the previous throttle to ramp down.
   for v_ego in (0.0, 10.0, 25.0, 33.0):
     for previous_accel in (0.0, 12.0, 24.0, -1.0):
-      for accel_raw in (-0.18, -3.6, -18.0, -54.0):
+      for accel_raw in (-1.0, -3.6, -18.0, -54.0):
         command, urgent, _ = CarController.blend_longitudinal_command(
           accel_raw, previous_accel, -4.0, v_ego, 1, True,
         )
@@ -189,14 +189,48 @@ def test_one_bar_does_not_delay_planned_braking():
 def test_one_bar_follows_gentle_throttle_reduction_and_brake_onset():
   previous_accel = 12.0
   # A smooth two-second slowdown must remain smooth at the CAN output while
-  # removing the delay on faster brake requests.
+  # removing the delay on faster brake requests. Throttle follows the request
+  # to zero and the brake joins it once a full step is requested.
   for frame in range(1, 101):
     accel_raw = 12.0 - frame * 0.15
     command, _, _ = CarController.blend_longitudinal_command(
       accel_raw, previous_accel, 0.0, 25.0, 1, True,
     )
-    assert isclose(command, accel_raw, abs_tol=1e-9)
+    expected = 0.0 if -1.0 < accel_raw < 0.0 else accel_raw
+    assert isclose(command, expected, abs_tol=1e-9)
     previous_accel = command
+
+
+def test_one_bar_first_brake_step_needs_a_full_step_request():
+  # CAN commands are whole steps and any negative step selects brake mode.
+  # Rounding used to turn half a step of request into a full brake step, which
+  # then overshot and released: brake mode chattered while following.
+  for v_ego in (0.0, 10.0, 25.0, 33.0):
+    for previous_accel in (0.0, 12.0, 24.0):
+      for accel_raw in (-0.18, -0.6, -0.99):
+        command, urgent, _ = CarController.blend_longitudinal_command(
+          accel_raw, previous_accel, -4.0, v_ego, 1, True,
+        )
+        assert command == 0.0
+        assert not urgent
+
+
+def test_one_bar_holds_an_engaged_brake_down_to_half_a_step():
+  command = -6.0
+  for accel_raw, expected in ((-2.0, -2.0), (-0.6, -0.6), (-0.5, 0.0), (-0.9, 0.0), (-1.0, -1.0), (-0.6, -0.6)):
+    command, _, _ = CarController.blend_longitudinal_command(accel_raw, command, 0.0, 25.0, 1, True)
+    assert command == expected, f"request {accel_raw} gave {command}"
+
+
+def test_one_bar_brake_hysteresis_never_hides_stock_braking():
+  # Stock asks for real braking while the planner asks for almost none.
+  command, urgent, params = CarController.blend_longitudinal_command(-0.5, 0.0, -16.0, 25.0, 1, True)
+  assert command == -params.stock_brake_rate
+  assert not urgent
+
+  command, urgent, _ = CarController.blend_longitudinal_command(-0.5, 0.0, -22.0, 25.0, 1, True)
+  assert command == -22.0
+  assert urgent
 
 
 def test_one_bar_cuts_throttle_when_coasting_is_requested():
