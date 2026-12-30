@@ -183,12 +183,14 @@ class CarState(CarStateBase):
     ret.cruiseState.available = True
 
     self.res_btn_pressed = bool(cp.vl["ACC_BUTTONS"]["RES_BUTTON"])
-    prev_distance_val = self.distance_val
-    self.distance_val = int(cp_cam.vl["PCM_BUTTONS"]["SET_DISTANCE"])
-    ret.personality = PROTON_DISTANCE_TO_PERSONALITY.get(self.distance_val, -1)
-    if self.distance_val != prev_distance_val:
-      ret.buttonEvents = create_button_events(1, 0, {1: ButtonType.gapAdjustCruise}) + \
-                         create_button_events(0, 1, {1: ButtonType.gapAdjustCruise})
+    distance_val = int(cp_cam.vl["PCM_BUTTONS"]["SET_DISTANCE"])
+    ret.personality = PROTON_DISTANCE_TO_PERSONALITY.get(distance_val, -1)
+    # A value that is not a bar must not count as a button press, which would change the bar.
+    if distance_val in PROTON_DISTANCE_TO_PERSONALITY:
+      if distance_val != self.distance_val:
+        ret.buttonEvents = create_button_events(1, 0, {1: ButtonType.gapAdjustCruise}) + \
+                           create_button_events(0, 1, {1: ButtonType.gapAdjustCruise})
+      self.distance_val = distance_val
 
     self.cruise_speed = int(cp_cam.vl["PCM_BUTTONS"]["ACC_SET_SPEED"]) * CV.KPH_TO_MS
     ret.cruiseState.speedCluster = self.cruise_speed

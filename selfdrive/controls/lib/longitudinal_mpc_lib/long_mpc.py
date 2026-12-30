@@ -9,6 +9,7 @@ from openpilot.common.swaglog import cloudlog
 # WARNING: imports outside of constants will not trigger a rebuild
 from openpilot.selfdrive.modeld.constants import index_function
 from openpilot.selfdrive.controls.radard import _LEAD_ACCEL_TAU
+from openpilot.selfdrive.controls.lib import close_follow
 
 if __name__ == '__main__':  # generating code
   from openpilot.third_party.acados.acados_template import AcadosModel, AcadosOcp, AcadosOcpSolver
@@ -222,9 +223,12 @@ def gen_long_ocp():
 
 
 class LongitudinalMpc:
-  def __init__(self, mode='acc', dt=DT_MDL):
+  def __init__(self, mode='acc', dt=DT_MDL, use_close_follow=False):
     self.mode = mode
     self.dt = dt
+    self.lead_filters = [close_follow.LeadFilter(), close_follow.LeadFilter()] if use_close_follow else None
+    self.following = False
+    self.gap_cost = close_follow.GAP_COST
     self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
     self.reset()
     self.source = SOURCES[2]
@@ -276,7 +280,11 @@ class LongitudinalMpc:
 
   def set_weights(self, prev_accel_constraint=True, personality=log.LongitudinalPersonality.standard):
     jerk_factor = get_jerk_factor(personality)
-    if self.mode == 'acc':
+    if self.mode == 'acc' and self.following:
+      cost_weights = [self.gap_cost, 0., 0., close_follow.ACCEL_COST, 0., close_follow.JERK_COST]
+      danger_cost = float(np.interp(self.x0[1], close_follow.DANGER_COST_BP, close_follow.DANGER_COST_V))
+      constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, danger_cost]
+    elif self.mode == 'acc':
       a_change_cost = A_CHANGE_COST if prev_accel_constraint else 0
       cost_weights = [X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST, jerk_factor * a_change_cost, jerk_factor * J_EGO_COST]
       constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
@@ -329,24 +337,35 @@ class LongitudinalMpc:
 
   def update(self, radarstate, v_cruise, x, v, a, j, personality=log.LongitudinalPersonality.standard):
     t_follow = get_T_FOLLOW(personality)
+    stop_distance = STOP_DISTANCE
+    danger_factor = LEAD_DANGER_FACTOR
+    leads = [radarstate.leadOne, radarstate.leadTwo]
     v_ego = self.x0[1]
     self.status = radarstate.leadOne.status or radarstate.leadTwo.status
 
-    lead_xv_0 = self.process_lead(radarstate.leadOne)
-    lead_xv_1 = self.process_lead(radarstate.leadTwo)
+    if self.lead_filters:
+      gap = close_follow.get_follow_gap(personality)
+      t_follow, stop_distance = gap.t_follow, gap.stop_distance
+      danger_factor = np.interp(v_ego, close_follow.DANGER_SPEED_BP, close_follow.DANGER_FACTOR_V)
+      leads = [f.update(lead, v_ego, all_lost=not self.status) for f, lead in zip(self.lead_filters, leads, strict=True)]
+      self.gap_cost = close_follow.get_gap_cost(leads, v_ego, gap)
+
+    lead_xv_0 = self.process_lead(leads[0])
+    lead_xv_1 = self.process_lead(leads[1])
 
     # To estimate a safe distance from a moving lead, we calculate how much stopping
     # distance that lead needs as a minimum. We can add that to the current distance
     # and then treat that as a stopped car/obstacle at this new distance.
-    lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1])
-    lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1])
+    # STOP_DISTANCE is compiled into the solver, so a shorter stop gap moves the lead forward instead.
+    lead_0_obstacle = lead_xv_0[:,0] + get_stopped_equivalence_factor(lead_xv_0[:,1]) + STOP_DISTANCE - stop_distance
+    lead_1_obstacle = lead_xv_1[:,0] + get_stopped_equivalence_factor(lead_xv_1[:,1]) + STOP_DISTANCE - stop_distance
 
     self.params[:,0] = ACCEL_MIN
     self.params[:,1] = ACCEL_MAX
 
     # Update in ACC mode or ACC/e2e blend
     if self.mode == 'acc':
-      self.params[:,5] = LEAD_DANGER_FACTOR
+      self.params[:,5] = danger_factor
 
       # Fake an obstacle for cruise, this ensures smooth acceleration to set speed
       # when the leads are no factor.
@@ -359,9 +378,16 @@ class LongitudinalMpc:
       cruise_obstacle = np.cumsum(T_DIFFS * v_cruise_clipped) + get_safe_obstacle_distance(v_cruise_clipped, t_follow)
       x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle, cruise_obstacle])
       self.source = SOURCES[np.argmin(x_obstacles[0])]
+      nearest = np.argmin(x_obstacles, axis=1)
+      # The close follow costs change speed too abruptly on an open road, where the stock ones do well.
+      self.following = self.lead_filters is not None and bool(np.any(nearest < 2))
 
       # These are not used in ACC mode
       x[:], v[:], a[:], j[:] = 0.0, 0.0, 0.0, 0.0
+      if self.following:
+        # Except a: brake along with the lead, then correct the gap. Braking for the gap alone starts late and ends hard.
+        lead_speeds = np.column_stack([lead_xv_0[:,1], lead_xv_1[:,1], np.zeros(N+1)])
+        a[:] = np.minimum(np.gradient(lead_speeds, T_IDXS, axis=0), 0.0)[np.arange(N+1), nearest]
 
     elif self.mode == 'blended':
       self.params[:,5] = 1.0

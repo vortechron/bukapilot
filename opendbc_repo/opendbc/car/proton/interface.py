@@ -69,6 +69,11 @@ class CarInterface(CarInterfaceBase):
     ret.enableBsm = True
     ret.stoppingDecelRate = 0.3
 
+    if candidate == CAR.PROTON_S70:
+      ret.vEgoStopping = 0.3
+      # Corrects hills, and pedals that answer stronger or weaker than planned.
+      ret.longitudinalTuning.kiV = [0.4]
+
     return ret
 
   def _update(self, c):

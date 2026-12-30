@@ -10,6 +10,7 @@ from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
+from opendbc.car.proton.values import CAR as PROTON
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -48,7 +49,7 @@ class Controls:
 
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
-    self.cem = ConditionalExperimentalMode()
+    self.cem = ConditionalExperimentalMode(close_follow=self.CP.carFingerprint == PROTON.PROTON_S70)
 
     self.LoC = LongControl(self.CP)
     self.VM = VehicleModel(self.CP)

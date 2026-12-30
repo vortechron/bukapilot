@@ -14,7 +14,8 @@ LOW_SPEED_LIMIT = 30 * CV.KPH_TO_MS
 TURN_OFF_CEM_SPEED = 110 * CV.KPH_TO_MS
 
 class ConditionalExperimentalMode:
-  def __init__(self):
+  def __init__(self, close_follow=False):
+    self.close_follow = close_follow
     self.curvature_filter = FirstOrderFilter(0, 1, DT_MDL)
     self.slow_lead_filter = FirstOrderFilter(0, 1, DT_MDL)
     # Faster filter for model stopping (0.3s time constant instead of 1.0s for quicker response)
@@ -110,7 +111,9 @@ class ConditionalExperimentalMode:
       should_enable = curve_detected or slow_lead_detected
       personality_type = int(self.params.get("LongitudinalPersonality"))
 
-      if (personality_type == 0):
+      if self.close_follow and (personality_type == 0 or not self.cem_enabled):
+        should_enable = False
+      elif (personality_type == 0):
         if not self.cem_enabled:
           should_enable = False
       elif (personality_type == 1):

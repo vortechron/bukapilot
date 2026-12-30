@@ -2,6 +2,7 @@ import numpy as np
 from time import monotonic
 
 from opendbc.can.packer import CANPacker
+from opendbc.car import DT_CTRL
 from opendbc.car.sng_helper import SngHelper
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_dist_to_meas_limits
@@ -17,6 +18,17 @@ CANCEL_SPAM_INTERVAL_FRAMES = 15
 CANCEL_SPAM_PRESS_COUNT = 2
 ACCEL_POSITIVE_SCALE = 16
 ACCEL_NEGATIVE_SCALE = 23
+
+# X50 FL and S70 only, below.
+RESUME_DELAY_S = {1: 0.5, 2: 1.5, 3: 3.1}  # by gap bar
+# A brake request this small has to add up to BRAKE_OWED_MAX before the brake is used.
+SMALL_BRAKE_ACCEL = -0.2  # m/s^2
+BRAKE_OWED_MAX = 0.2  # m/s
+BRAKE_RELEASE_ACCEL = -0.5 / ACCEL_NEGATIVE_SCALE  # rounds to no brake on CAN
+# The car's own ACC keeps watching the road. Its mild braking only asks for its own wider gap,
+# hard braking passes through in full. Below -138 one of the CAN signals wraps around.
+STOCK_BRAKE_CMD_BP = [-138.0, -50.0, -30.0]
+STOCK_BRAKE_CMD_V = [-138.0, -50.0, 0.0]
 
 try:
   from openpilot.common.features import Features
@@ -67,6 +79,30 @@ class CarController(CarControllerBase):
     self.cancel_press_cnt = 0
     self.last_cancel_press = 0
 
+    self.close_follow = CP.carFingerprint == CAR.PROTON_S70
+    self.braking = False
+    self.brake_owed = 0.0  # m/s of slowing asked for but held back
+    self.acc_cmd = 0.0
+
+  def _calm_accel_cmd(self, CC, CS):
+    accel = CC.actuators.accel if CC.longActive else 0.0
+    if accel > BRAKE_RELEASE_ACCEL:
+      self.braking = False
+    elif not self.braking:
+      self.braking = accel < SMALL_BRAKE_ACCEL or self.brake_owed > BRAKE_OWED_MAX
+    self.brake_owed = 0.0 if self.braking else max(self.brake_owed - accel * 2 * DT_CTRL, 0.0)
+
+    if accel >= 0.0:
+      cmd = accel * ACCEL_POSITIVE_SCALE
+    else:
+      cmd = accel * ACCEL_NEGATIVE_SCALE if self.braking else 0.0
+
+    stock_brake = float(np.interp(CS.stock_acc_cmd, STOCK_BRAKE_CMD_BP, STOCK_BRAKE_CMD_V))
+    self.stock_longitudinal_contributing = CC.longActive and stock_brake < min(cmd, 0.0)
+    if self.stock_longitudinal_contributing:
+      cmd = stock_brake
+    return float(round(cmd))
+
   def _compute_steer(self, CC, CS):
     new_steer = round(CC.actuators.torque * self.params.STEER_MAX)
     apply_steer = apply_proton_steer_torque_limits(new_steer, self.last_steer, 0, self.params)
@@ -91,6 +127,8 @@ class CarController(CarControllerBase):
     return apply_steer, lat_active, steer_enabled
 
   def _update_sng(self, CC, CS, can_sends):
+    if self.close_follow:
+      self.sng.initial_delay = round(RESUME_DELAY_S[CS.distance_val] / DT_CTRL)
     if (press := self.sng.tick(
       self.frame,
       CS.cruise_standstill and CC.longActive,
@@ -123,7 +161,6 @@ class CarController(CarControllerBase):
     can_sends = []
     actuators = CC.actuators
     pcm_cancel_cmd = CC.cruiseControl.cancel
-    accel_cmd = actuators.accel
 
     apply_steer, lat_active, steer_enabled = self._compute_steer(CC, CS)
 
@@ -164,12 +201,15 @@ class CarController(CarControllerBase):
       )
 
       if self.openpilot_long:
-        accel_cmd = accel_cmd * ACCEL_POSITIVE_SCALE if accel_cmd >= 0 else accel_cmd * ACCEL_NEGATIVE_SCALE
+        if self.close_follow:
+          self.acc_cmd = self._calm_accel_cmd(CC, CS)
+        else:
+          self.acc_cmd = actuators.accel * ACCEL_POSITIVE_SCALE if actuators.accel >= 0 else actuators.accel * ACCEL_NEGATIVE_SCALE
 
         can_sends.append(
           create_acc_cmd(
             self.packer,
-            accel_cmd,
+            self.acc_cmd,
             CC.longActive,
             CS.out.gasPressed and CS.out.cruiseState.enabled,
             CS.out.standstill,
@@ -181,7 +221,7 @@ class CarController(CarControllerBase):
 
     self.last_steer = apply_steer
     new_actuators = actuators.as_builder()
-    new_actuators.accel = accel_cmd / ACCEL_POSITIVE_SCALE if accel_cmd >= 0 else accel_cmd / ACCEL_NEGATIVE_SCALE
+    new_actuators.accel = self.acc_cmd / ACCEL_POSITIVE_SCALE if self.acc_cmd >= 0 else self.acc_cmd / ACCEL_NEGATIVE_SCALE
     new_actuators.torque = apply_steer / self.params.STEER_MAX
     new_actuators.torqueOutputCan = apply_steer
 

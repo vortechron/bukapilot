@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 import math
 import time
+from collections import deque
+
 import numpy as np
 
 import cereal.messaging as messaging
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
+from opendbc.car.proton.values import CAR as PROTON
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.selfdrive.controls.lib import close_follow
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -87,7 +91,8 @@ class LongitudinalPlanner:
   def __init__(self, CP, init_v=0.0, init_a=0.0, dt=DT_MDL):
     self.CP = CP
     self.params = Params()
-    self.mpc = LongitudinalMpc(dt=dt)
+    self.close_follow = CP.carFingerprint == PROTON.PROTON_S70
+    self.mpc = LongitudinalMpc(dt=dt, use_close_follow=self.close_follow)
     # TODO remove mpc modes when TR released
     self.mpc.mode = 'acc'
     self.fcw = False
@@ -95,10 +100,13 @@ class LongitudinalPlanner:
     self.allow_throttle = True
 
     self.a_desired = init_a
-    self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
+    # Planning from a remembered speed instead of the real one lets the gap drift on hills.
+    self.v_desired_filter = FirstOrderFilter(init_v, 0.0 if self.close_follow else 2.0, self.dt)
     self.prev_accel_clip = [ACCEL_MIN, ACCEL_MAX]
     self.output_a_target = 0.0
     self.output_should_stop = False
+    # Requests the car has not answered yet.
+    self.unanswered = deque([0.0] * round(CP.longitudinalActuatorDelay / dt), maxlen=round(CP.longitudinalActuatorDelay / dt))
     self.danger_override_active = False
     self._danger_override_active = False
     self._danger_hold_until_t = 0.0
@@ -193,12 +201,17 @@ class LongitudinalPlanner:
       self.v_desired_filter.x = v_ego
       # Clip aEgo to cruise limits to prevent large accelerations when becoming active
       self.a_desired = np.clip(sm['carState'].aEgo, accel_clip[0], accel_clip[1])
+      # The car keeps slowing down for a moment after the driver lets go of the brake.
+      self.unanswered.extend([min(self.a_desired, 0.0)] * len(self.unanswered))
 
     # Prevent divergence, smooth in current v_ego
     self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
     x, v, a, j, throttle_prob = self.parse_model(sm['modelV2'])
     # Don't clip at low speeds since throttle_prob doesn't account for creep
     self.allow_throttle = throttle_prob > ALLOW_THROTTLE_THRESHOLD or v_ego <= MIN_ALLOW_THROTTLE_SPEED
+    # The model expects a human-sized gap, so behind a lead it would hold the car back from a closer one.
+    if self.close_follow and mode == 'acc' and close_follow.is_following(sm['radarState'].leadOne, v_ego, sm['selfdriveState'].personality):
+      self.allow_throttle = True
 
     if not self.allow_throttle:
       clipped_accel_coast = max(accel_coast, accel_clip[0])
@@ -229,18 +242,28 @@ class LongitudinalPlanner:
     action_t =  self.CP.longitudinalActuatorDelay + DT_MDL
     output_a_target_mpc, output_should_stop_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                                                         action_t=action_t, vEgoStopping=self.CP.vEgoStopping)
+    if self.close_follow:
+      # get_accel_from_plan overshoots when the planned accel bends quickly.
+      output_a_target_mpc = np.interp(action_t, CONTROL_N_T_IDX, self.a_desired_trajectory)
+      speed_change = sum(self.unanswered) * self.dt
+      if self.v_desired_trajectory[0] > 0.0:  # a failed plan is all zeros
+        planned_change = np.interp(action_t, CONTROL_N_T_IDX, self.v_desired_trajectory) - self.v_desired_trajectory[0]
+        output_a_target_mpc -= max(speed_change - planned_change - close_follow.LATE_SPEED, 0.0) / close_follow.LATE_S
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
+    was_stopping = self.output_should_stop
     if mode == 'acc':
       output_a_target = output_a_target_mpc
       self.output_should_stop = output_should_stop_mpc
     else:
       output_a_target = min(output_a_target_mpc, output_a_target_e2e)
       self.output_should_stop = output_should_stop_e2e or output_should_stop_mpc
+    if self.close_follow:
+      self.output_should_stop &= was_stopping or v_ego + min(speed_change, 0.0) < close_follow.SOFT_STOP_SPEED
 
     lead = sm['radarState'].leadOne
-    v_rel = float(lead.vRel) if lead.status else 0.0
+    v_rel = float(lead.vRel) if lead.status and not self.close_follow else 0.0
     danger_rel_on = lead.status and v_rel <= -DANGER_VREL_ON_MPS
     danger_rel_off = lead.status and v_rel <= -DANGER_VREL_OFF_MPS
 
@@ -285,6 +308,7 @@ class LongitudinalPlanner:
       cloudlog.warning("accel_final cleared nav_speed_inactive")
       self._last_accel_final_log_key = None
     self.prev_accel_clip = accel_clip
+    self.unanswered.append(float(self.output_a_target))
 
   def publish(self, sm, pm):
     plan_send = messaging.new_message('longitudinalPlan')
